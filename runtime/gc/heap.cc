@@ -198,9 +198,15 @@ static const char* kRegionSpaceName = "main space (region space)";
 // If true, we log all GCs in the both the foreground and background. Used for debugging.
 static constexpr bool kLogAllGCs = false;
 
-// Use Max heap for 2 seconds, this is smaller than the usual 5s window since we don't want to leave
-// allocate with relaxed ergonomics for that long.
-static constexpr size_t kPostForkMaxHeapDurationMS = 2000;
+// Use max heap for 5 seconds. Upstream uses 2, but on slow devices many apps need 3 to 5 seconds to
+// start, and shrinking the limit earlier makes them collect garbage in the middle of it.
+static constexpr size_t kPostForkMaxHeapDurationMS = 5000;
+
+// How long a process has to be out of sight (not jank perceptible) before its heap is compacted. The
+// compaction takes a second of CPU time on slow devices. Done at once, it runs while the next app
+// starts or the home screen or notification shade animates, and again every time the user switches
+// back and forth. It must stay below the time after which cached apps may get frozen (10 s).
+static constexpr uint64_t kBackgroundTransitionDelayMS = 5000;
 
 #if defined(__LP64__) || !defined(ADDRESS_SANITIZER)
 // 32 MB (0x2000000) is picked to ensure it is aligned to the largest supported PMD
@@ -1147,8 +1153,13 @@ void Heap::UpdateProcessState(ProcessState old_process_state, ProcessState new_p
       // If background_collector_type_ is kCollectorTypeHomogeneousSpaceCompact then we have
       // special handling which does a homogenous space compaction once but then doesn't transition
       // the collector. Similarly, we invoke a full compaction for kCollectorTypeCC but don't
-      // transition the collector.
-      RequestCollectorTransition(background_collector_type_, 0);
+      // transition the collector. If the process becomes jank perceptible again before the delay
+      // is over, DoPendingCollectorTransition() finds the foreground collector type and does
+      // nothing.
+      RequestCollectorTransition(background_collector_type_,
+                                 kStressCollectorTransition
+                                     ? 0
+                                     : MsToNs(kBackgroundTransitionDelayMS));
     }
   }
 }
