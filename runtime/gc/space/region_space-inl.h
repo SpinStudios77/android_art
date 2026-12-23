@@ -321,7 +321,8 @@ inline mirror::Object* RegionSpace::AllocLarge(size_t num_bytes,
   MutexLock mu(Thread::Current(), region_lock_);
   if (!kForEvac) {
     // Retain sufficient free regions for full evacuation.
-    if ((num_non_free_regions_ + num_regs_in_large_region) * 2 > num_regions_) {
+    const size_t needed = (num_non_free_regions_ + num_regs_in_large_region) * 2;
+    if (needed > num_regions_ && !MapMoreRegions(needed)) {
       return nullptr;
     }
   }
@@ -368,6 +369,15 @@ inline mirror::Object* RegionSpace::AllocLarge(size_t num_bytes,
                                          bytes_allocated,
                                          usable_size,
                                          bytes_tl_bulk_allocated);
+    if (region == nullptr && MapMoreRegions(num_regions_ + num_regs_in_large_region)) {
+      // There were enough free regions, but not side by side: now there are at the end.
+      region = AllocLargeInRange<kForEvac>(non_free_region_index_limit_,
+                                           num_regions_,
+                                           num_regs_in_large_region,
+                                           bytes_allocated,
+                                           usable_size,
+                                           bytes_tl_bulk_allocated);
+    }
   }
   if (kForEvac && region != nullptr) {
     TraceHeapSize();

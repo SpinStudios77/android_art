@@ -137,6 +137,15 @@ class RegionSpace final : public ContinuousMemMapAllocSpace {
   // growth limit.
   void ClampGrowthLimit(size_t new_capacity) REQUIRES(!region_lock_);
 
+  // Unmap the regions at the end of the space that aren't needed for now, so that others can use
+  // the address range. They are mapped again when the space grows, see `MapMoreRegions`; `Limit()`
+  // doesn't change.
+  //
+  // This is for 32-bit processes, where the space takes a large part of all addresses, twice the
+  // maximum size of the heap. Many apps only need a small part of it, for example games, which have
+  // a few megabytes of Java objects, but can run out of addresses for their native memory.
+  void ReleaseUnusedAddressRange() REQUIRES(!region_lock_);
+
   EXPORT void Dump(std::ostream& os) const override;
   void DumpRegions(std::ostream& os) REQUIRES(!region_lock_);
   // Dump region containing object `obj`. Precondition: `obj` is in the region space.
@@ -716,6 +725,12 @@ class RegionSpace final : public ContinuousMemMapAllocSpace {
   }
 
   EXPORT Region* AllocateRegion(bool for_evac) REQUIRES(region_lock_);
+
+  // Increase `num_regions_` to at least `needed` regions, by mapping again what
+  // `ReleaseUnusedAddressRange` has unmapped. Return false if there can't be so many: because of the
+  // maximum size of the space, or because the address range is used by something else by now. In the
+  // latter case the space keeps its current size for good.
+  EXPORT bool MapMoreRegions(size_t needed) REQUIRES(region_lock_);
   void RevokeThreadLocalBuffersLocked(Thread* thread, bool reuse) REQUIRES(region_lock_);
 
   // Scan region range [`begin`, `end`) in increasing order to try to
@@ -750,7 +765,8 @@ class RegionSpace final : public ContinuousMemMapAllocSpace {
   // Cached version of Heap::use_generational_cc_.
   const bool use_generational_cc_;
   uint32_t time_;                  // The time as the number of collections since the startup.
-  size_t num_regions_;             // The number of regions in this space.
+  size_t num_regions_;             // The number of regions in this space that are mapped.
+  size_t max_num_regions_ GUARDED_BY(region_lock_);  // The number that this space can grow to.
   uint64_t madvise_time_;          // The amount of time spent in madvise for purging pages.
   // The number of non-free regions in this space.
   size_t num_non_free_regions_ GUARDED_BY(region_lock_);

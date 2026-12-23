@@ -4001,6 +4001,9 @@ void Heap::ClampGrowthLimit() {
     DCHECK(region_space_ != nullptr);
     // Twice the capacity as CC needs extra space for evacuating objects.
     region_space_->ClampGrowthLimit(2 * capacity_);
+    if (kRuntimePointerSize == PointerSize::k32) {
+      region_space_->ReleaseUnusedAddressRange();
+    }
   } else if (collector_type_ == kCollectorTypeCMC) {
     DCHECK(gUseUserfaultfd);
     DCHECK_NE(mark_compact_, nullptr);
@@ -4032,6 +4035,9 @@ void Heap::ClearGrowthLimit() {
   if (main_space_backup_.get() != nullptr) {
     main_space_backup_->ClearGrowthLimit();
     main_space_backup_->SetFootprintLimit(main_space_backup_->Capacity());
+  }
+  if (region_space_ != nullptr && kRuntimePointerSize == PointerSize::k32) {
+    region_space_->ReleaseUnusedAddressRange();
   }
 }
 

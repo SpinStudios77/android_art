@@ -110,6 +110,7 @@ RegionSpace::RegionSpace(const std::string& name, MemMap&& mem_map, bool use_gen
       use_generational_cc_(use_generational_cc),
       time_(1U),
       num_regions_(mem_map_.Size() / kRegionSize),
+      max_num_regions_(num_regions_),
       madvise_time_(0U),
       num_non_free_regions_(0U),
       num_evac_regions_(0U),
@@ -809,7 +810,8 @@ void RegionSpace::ClampGrowthLimit(size_t new_capacity) {
     LOG(WARNING) << "Couldn't clamp region space as there are regions in use beyond growth limit.";
     return;
   }
-  num_regions_ = new_num_regions;
+  max_num_regions_ = new_num_regions;
+  num_regions_ = std::min(num_regions_, new_num_regions);
   if (kCyclicRegionAllocation && cyclic_alloc_region_index_ >= num_regions_) {
     cyclic_alloc_region_index_ = 0u;
   }
@@ -1038,8 +1040,53 @@ void RegionSpace::TraceHeapSize() {
   heap->TraceHeapSize(heap->GetBytesAllocated() + EvacBytes());
 }
 
+void RegionSpace::ReleaseUnusedAddressRange() {
+  // What an app can allocate before the space has to grow for the first time.
+  static constexpr size_t kMinFreeRegions = 48 * MB / kRegionSize;
+  MutexLock mu(Thread::Current(), region_lock_);
+  // Half of the regions are kept free for evacuation, see `AllocateRegion`.
+  const size_t keep = std::max(non_free_region_index_limit_, num_non_free_regions_ * 2) + kMinFreeRegions;
+  if (keep >= num_regions_) {
+    return;
+  }
+  CheckedCall(munmap, __FUNCTION__, regions_[keep].Begin(), (num_regions_ - keep) * kRegionSize);
+  num_regions_ = keep;
+  if (kCyclicRegionAllocation && cyclic_alloc_region_index_ >= num_regions_) {
+    cyclic_alloc_region_index_ = 0u;
+  }
+}
+
+bool RegionSpace::MapMoreRegions(size_t needed) {
+  static constexpr size_t kStep = 32 * MB / kRegionSize;
+  DCHECK_GT(needed, num_regions_);
+  if (needed > max_num_regions_) {
+    return false;
+  }
+  // Take more than what is needed if possible, so that this doesn't happen too often.
+  for (size_t target : {std::min(RoundUp(needed, kStep), max_num_regions_), needed}) {
+    uint8_t* const begin = Begin() + num_regions_ * kRegionSize;
+    const size_t size = (target - num_regions_) * kRegionSize;
+    // Without MAP_FIXED, `begin` is only a wish: nothing is replaced if it is in use.
+    void* const result =
+        mmap(begin, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (result == begin) {
+      MemMap::SetDebugName(result, GetName(), size);
+      num_regions_ = target;
+      return true;
+    }
+    if (result != MAP_FAILED) {
+      CheckedCall(munmap, __FUNCTION__, result, size);
+    }
+  }
+  LOG(WARNING) << "The region space can't grow beyond " << PrettySize(num_regions_ * kRegionSize)
+               << ", its address range is used by something else";
+  max_num_regions_ = num_regions_;
+  return false;
+}
+
 RegionSpace::Region* RegionSpace::AllocateRegion(bool for_evac) {
-  if (!for_evac && (num_non_free_regions_ + 1) * 2 > num_regions_) {
+  if (!for_evac && (num_non_free_regions_ + 1) * 2 > num_regions_ &&
+      !MapMoreRegions((num_non_free_regions_ + 1) * 2)) {
     return nullptr;
   }
   for (size_t i = 0; i < num_regions_; ++i) {
