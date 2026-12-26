@@ -70,6 +70,14 @@ public class BackgroundDexoptJob implements ArtServiceJobInterface {
 
     @VisibleForTesting public static final long JOB_INTERVAL_MS = TimeUnit.DAYS.toMillis(1);
 
+    /**
+     * When the job after a system update starts after the boot, at the earliest: many apps start by
+     * themselves in the first minutes.
+     */
+    private static final long AFTER_UPDATE_LATENCY_MS = TimeUnit.MINUTES.toMillis(5);
+    /** How long it pauses if it had to stop before all apps were done. */
+    private static final long AFTER_UPDATE_BACKOFF_MS = TimeUnit.MINUTES.toMillis(2);
+
     @NonNull private final Injector mInjector;
 
     @GuardedBy("this") @Nullable private CompletableFuture<Result> mRunningJob = null;
@@ -158,6 +166,13 @@ public class BackgroundDexoptJob implements ArtServiceJobInterface {
                 Utils.executeAndWait(
                         callback.executor(), () -> { callback.get().onOverrideJobInfo(builder); });
             }
+        } else if (jobType == JobType.AFTER_UPDATE) {
+            // Until it has run, all apps are interpreted, which costs more battery than this. The
+            // apps used last come first, and those that are done are skipped after a pause.
+            builder.setRequiresCharging(false)
+                    .setMinimumLatency(AFTER_UPDATE_LATENCY_MS)
+                    .setBackoffCriteria(AFTER_UPDATE_BACKOFF_MS, JobInfo.BACKOFF_POLICY_LINEAR)
+                    .setPersisted(true);
         }
 
         JobInfo info = builder.build();
@@ -308,7 +323,13 @@ public class BackgroundDexoptJob implements ArtServiceJobInterface {
         /** An arbitrary number. Must be unique among all jobs owned by the system uid. */
         BG_DEXOPT(27873780, ReasonMapping.REASON_BG_DEXOPT),
         /** An arbitrary number. Must be unique among all jobs owned by the system uid. */
-        POST_UNATTENDED_REBOOT(27873782, ReasonMapping.REASON_POST_UNATTENDED_REBOOT);
+        POST_UNATTENDED_REBOOT(27873782, ReasonMapping.REASON_POST_UNATTENDED_REBOOT),
+        /**
+         * Runs once after a system update: it changes the boot image, and with that the compiled
+         * code of all apps becomes invalid. An arbitrary number. Must be unique among all jobs
+         * owned by the system uid.
+         */
+        AFTER_UPDATE(27873783, ReasonMapping.REASON_BG_DEXOPT);
 
         private final int jobId;
         private final @NonNull String reason;

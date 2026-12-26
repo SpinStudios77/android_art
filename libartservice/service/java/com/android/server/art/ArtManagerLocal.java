@@ -140,6 +140,8 @@ public final class ArtManagerLocal {
     @NonNull private final Injector mInjector;
 
     private boolean mShouldCommitPreRebootStagedFiles = false;
+    /** Whether this is the first boot after an update, see {@link #systemReady()}. */
+    private volatile boolean mShouldRunAfterUpdateJob = false;
     @GuardedBy("mShouldRunPostUnattendedRebootJobLock")
     private boolean mShouldRunPostUnattendedRebootJob = false;
     private final Object mShouldRunPostUnattendedRebootJobLock = new Object();
@@ -939,6 +941,8 @@ public final class ArtManagerLocal {
             @Nullable @CallbackExecutor Executor progressCallbackExecutor,
             @Nullable Consumer<OperationProgress> progressCallback) {
         AsLog.d("onBoot: reason=" + bootReason);
+        mShouldRunAfterUpdateJob = bootReason.equals(ReasonMapping.REASON_BOOT_AFTER_OTA)
+                || bootReason.equals(ReasonMapping.REASON_BOOT_AFTER_MAINLINE_UPDATE);
         try (var snapshot = mInjector.getPackageManagerLocal().withFilteredSnapshot()) {
             if ((bootReason.equals(ReasonMapping.REASON_BOOT_AFTER_OTA)
                         || bootReason.equals(ReasonMapping.REASON_BOOT_AFTER_MAINLINE_UPDATE))) {
@@ -1033,6 +1037,20 @@ public final class ArtManagerLocal {
      */
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     void systemReady() {
+        if (mShouldRunAfterUpdateJob) {
+            // The update made the compiled code of all apps invalid. The daily job would only
+            // compile them again when the device is idle and charging, so usually the next night.
+            mInjector.getContext().registerReceiver(new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    context.unregisterReceiver(this);
+                    int status = getBackgroundDexoptJob().schedule(
+                            BackgroundDexoptJob.JobType.AFTER_UPDATE);
+                    AsLog.i("Job after the update scheduled: " + status);
+                }
+            }, new IntentFilter(Intent.ACTION_BOOT_COMPLETED));
+        }
+
         synchronized (mShouldRunPostUnattendedRebootJobLock) {
             AsLog.d("systemReady: mShouldCommitPreRebootStagedFiles="
                     + mShouldCommitPreRebootStagedFiles
