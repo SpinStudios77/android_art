@@ -804,23 +804,37 @@ void RegionSpace::Unprotect() {
 
 void RegionSpace::ClampGrowthLimit(size_t new_capacity) {
   MutexLock mu(Thread::Current(), region_lock_);
-  CHECK_LE(new_capacity, NonGrowthLimitCapacity());
   size_t new_num_regions = new_capacity / kRegionSize;
+  CHECK_LE(new_num_regions, max_num_regions_);
   if (non_free_region_index_limit_ > new_num_regions) {
     LOG(WARNING) << "Couldn't clamp region space as there are regions in use beyond growth limit.";
     return;
   }
+  const bool all_mapped = num_regions_ == max_num_regions_;
   max_num_regions_ = new_num_regions;
-  num_regions_ = std::min(num_regions_, new_num_regions);
+  SetMappedRegions(std::min(num_regions_, new_num_regions));
+  GetMarkBitmap()->SetHeapSize(new_capacity);
+  if (all_mapped) {
+    // Otherwise, something else could be there after `ReleaseUnusedAddressRange`.
+    GetMemMap()->SetSize(new_capacity);
+  }
+}
+
+void RegionSpace::SetMappedRegions(size_t num_regions) {
+  num_regions_ = num_regions;
   if (kCyclicRegionAllocation && cyclic_alloc_region_index_ >= num_regions_) {
     cyclic_alloc_region_index_ = 0u;
   }
-  SetLimit(Begin() + new_capacity);
-  if (Size() > new_capacity) {
-    SetEnd(Limit());
+  SetLimit(Begin() + num_regions * kRegionSize);
+  SetEnd(Limit());
+}
+
+RegionSpace::~RegionSpace() {
+  MutexLock mu(Thread::Current(), region_lock_);
+  if (num_regions_ * kRegionSize < GetMemMap()->Size()) {
+    CheckedCall(munmap, __FUNCTION__, Begin(), num_regions_ * kRegionSize);
+    GetMemMap()->ResetInForkedProcess();  // Forget the mapping without unmapping its range.
   }
-  GetMarkBitmap()->SetHeapSize(new_capacity);
-  GetMemMap()->SetSize(new_capacity);
 }
 
 void RegionSpace::Dump(std::ostream& os) const {
@@ -1049,11 +1063,10 @@ void RegionSpace::ReleaseUnusedAddressRange() {
   if (keep >= num_regions_) {
     return;
   }
-  CheckedCall(munmap, __FUNCTION__, regions_[keep].Begin(), (num_regions_ - keep) * kRegionSize);
-  num_regions_ = keep;
-  if (kCyclicRegionAllocation && cyclic_alloc_region_index_ >= num_regions_) {
-    cyclic_alloc_region_index_ = 0u;
-  }
+  // First the limit: as soon as the range is unmapped, large objects of other threads can be there.
+  const size_t old_num_regions = num_regions_;
+  SetMappedRegions(keep);
+  CheckedCall(munmap, __FUNCTION__, regions_[keep].Begin(), (old_num_regions - keep) * kRegionSize);
 }
 
 bool RegionSpace::MapMoreRegions(size_t needed) {
@@ -1070,8 +1083,11 @@ bool RegionSpace::MapMoreRegions(size_t needed) {
     void* const result =
         mmap(begin, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (result == begin) {
+      SetMappedRegions(target);
+      // Other threads read the limit without a lock or barrier. They must not see an object in the
+      // new regions together with the old limit. A system call before the first such object exists
+      // takes far longer than a processor can execute reads ahead of time.
       MemMap::SetDebugName(result, GetName(), size);
-      num_regions_ = target;
       return true;
     }
     if (result != MAP_FAILED) {

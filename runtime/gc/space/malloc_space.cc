@@ -224,7 +224,7 @@ ZygoteSpace* MallocSpace::CreateZygoteSpace(const char* alloc_space_name, bool l
                                      allocator,
                                      End(),
                                      end,
-                                     limit_,
+                                     Limit(),
                                      growth_limit,
                                      CanMoveObjects());
   SetLimit(End());
@@ -286,7 +286,7 @@ void MallocSpace::ClampGrowthLimit() {
     temp_bitmap_.SetHeapSize(new_capacity);
   }
   GetMemMap()->SetSize(new_capacity);
-  limit_ = Begin() + new_capacity;
+  SetLimit(Begin() + new_capacity);
 }
 
 }  // namespace space

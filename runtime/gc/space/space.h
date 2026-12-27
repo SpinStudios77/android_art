@@ -280,7 +280,7 @@ class ContinuousSpace : public Space {
 
   // The end of the address range covered by the space.
   uint8_t* Limit() const {
-    return limit_;
+    return limit_.load(std::memory_order_relaxed);
   }
 
   // Change the end of the space. Be careful with use since changing the end of a space to an
@@ -290,7 +290,7 @@ class ContinuousSpace : public Space {
   }
 
   void SetLimit(uint8_t* limit) {
-    limit_ = limit;
+    limit_.store(limit, std::memory_order_relaxed);
   }
 
   // Current size of space
@@ -337,8 +337,8 @@ class ContinuousSpace : public Space {
   // Current end of the space.
   Atomic<uint8_t*> end_;
 
-  // Limit of the space.
-  uint8_t* limit_;
+  // Limit of the space. The region space of 32-bit processes changes it while others read it.
+  Atomic<uint8_t*> limit_;
 
  private:
   DISALLOW_IMPLICIT_CONSTRUCTORS(ContinuousSpace);

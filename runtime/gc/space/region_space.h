@@ -138,13 +138,17 @@ class RegionSpace final : public ContinuousMemMapAllocSpace {
   void ClampGrowthLimit(size_t new_capacity) REQUIRES(!region_lock_);
 
   // Unmap the regions at the end of the space that aren't needed for now, so that others can use
-  // the address range. They are mapped again when the space grows, see `MapMoreRegions`; `Limit()`
-  // doesn't change.
+  // the address range. They are mapped again when the space grows, see `MapMoreRegions`. `Limit()` is
+  // the end of what is mapped, so that `HasAddress()` is false for whatever others put behind it:
+  // large objects, which have mappings of their own, or native memory.
   //
   // This is for 32-bit processes, where the space takes a large part of all addresses, twice the
   // maximum size of the heap. Many apps only need a small part of it, for example games, which have
   // a few megabytes of Java objects, but can run out of addresses for their native memory.
   void ReleaseUnusedAddressRange() REQUIRES(!region_lock_);
+
+  // Unmaps the regions, but not what others have put into the released part of the address range.
+  ~RegionSpace() override;
 
   EXPORT void Dump(std::ostream& os) const override;
   void DumpRegions(std::ostream& os) REQUIRES(!region_lock_);
@@ -398,6 +402,9 @@ class RegionSpace final : public ContinuousMemMapAllocSpace {
 
  private:
   RegionSpace(const std::string& name, MemMap&& mem_map, bool use_generational_cc);
+
+  // Set the end of the space to the end of the first `num_regions` regions.
+  void SetMappedRegions(size_t num_regions) REQUIRES(region_lock_);
 
   class Region {
    public:
