@@ -100,6 +100,15 @@ public class BackgroundDexoptJob implements ArtServiceJobInterface {
     public boolean onStartJob(
             @NonNull BackgroundDexoptJobService jobService, @NonNull JobParameters params) {
         JobType jobType = JobType.fromJobId(params.getJobId());
+        if (jobType == JobType.AFTER_UPDATE
+                && SystemClock.elapsedRealtime() < AFTER_UPDATE_LATENCY_MS) {
+            // The device was restarted before all apps were done. The job is persisted and its
+            // waiting time is over, so it would start in the busiest minutes of this boot.
+            // "true" means to try again after AFTER_UPDATE_BACKOFF_MS.
+            AsLog.i("Job after the update postponed: the device has just started");
+            jobService.jobFinished(params, true /* wantsReschedule */);
+            return true;
+        }
         start(jobType).thenAcceptAsync(result -> {
             boolean wantsReschedule = false;
 
