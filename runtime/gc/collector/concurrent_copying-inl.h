@@ -32,11 +32,33 @@ namespace art HIDDEN {
 namespace gc {
 namespace collector {
 
+inline void ConcurrentCopying::PushOntoMarkStack(Thread* const self, mirror::Object* to_ref) {
+  // Only the GC-running thread changes the mode and, unless the stack is shared, uses the GC mark
+  // stack. So it needs no ordering here. This runs once per live object.
+  if (LIKELY(self == thread_running_gc_) && LIKELY(!gc_mark_stack_->IsFull())) {
+    MarkStackMode mark_stack_mode = mark_stack_mode_.load(std::memory_order_relaxed);
+    if (LIKELY(mark_stack_mode == kMarkStackModeThreadLocal ||
+               mark_stack_mode == kMarkStackModeGcExclusive)) {
+      gc_mark_stack_->PushBack(to_ref);
+      return;
+    }
+  }
+  PushOntoMarkStackSlow(self, to_ref);
+}
+
+inline bool ConcurrentCopying::IsDoneScanning(Thread* const self) const {
+  bool done = done_scanning_.load(std::memory_order_relaxed);
+  if (self != thread_running_gc_) {
+    std::atomic_thread_fence(std::memory_order_acquire);
+  }
+  return done;
+}
+
 inline mirror::Object* ConcurrentCopying::MarkUnevacFromSpaceRegion(
     Thread* const self,
     mirror::Object* ref,
     accounting::ContinuousSpaceBitmap* bitmap) {
-  if (use_generational_cc_ && !done_scanning_.load(std::memory_order_acquire)) {
+  if (use_generational_cc_ && !IsDoneScanning(self)) {
     // Everything in the unevac space should be marked for young generation CC,
     // except for large objects.
     DCHECK(!young_gen_ || region_space_bitmap_->Test(ref) || region_space_->IsLargeObject(ref))
@@ -162,7 +184,8 @@ inline mirror::Object* ConcurrentCopying::Mark(Thread* const self,
         mirror::Object* to_ref = GetFwdPtr(from_ref);
         if (to_ref == nullptr) {
           // It isn't marked yet. Mark it by copying it to the to-space.
-          to_ref = Copy(self, from_ref, holder, offset);
+          // The GC-running thread gets here from Process(), which stores the result with a release.
+          to_ref = Copy(self, from_ref, holder, offset, /*published_with_release=*/ kFromGCThread);
         }
         // The copy should either be in a to-space region, or in the
         // non-moving space, if it could not fit in a to-space region.

@@ -166,19 +166,62 @@ class ConcurrentCopying : public GarbageCollector {
       REQUIRES_SHARED(Locks::mutator_lock_);
 
  private:
-  EXPORT void PushOntoMarkStack(Thread* const self, mirror::Object* obj)
+  // Remember `obj` for scanning. The GC-running thread needs neither a lock nor a barrier for that.
+  ALWAYS_INLINE void PushOntoMarkStack(Thread* const self, mirror::Object* obj)
+      REQUIRES_SHARED(Locks::mutator_lock_) REQUIRES(!mark_stack_lock_);
+  // The same for all other cases: a mutator, or a mark stack that is shared.
+  EXPORT void PushOntoMarkStackSlow(Thread* const self, mirror::Object* obj)
+      REQUIRES_SHARED(Locks::mutator_lock_) REQUIRES(!mark_stack_lock_);
+  // Returns whether scanning the dirty cards is over. Only the GC-running thread changes that, so
+  // it can read the flag without a barrier; for everyone else it is a load-acquire.
+  ALWAYS_INLINE bool IsDoneScanning(Thread* const self) const;
+  // Empty the GC mark stack and process every object on it, in batches that share the memory
+  // barriers. Returns the number of objects.
+  size_t DrainGcMarkStack() REQUIRES_SHARED(Locks::mutator_lock_)
+      REQUIRES(!mark_stack_lock_);
+  // Copies, changed fields and scanned objects that the GC-running thread has yet to publish.
+  struct EvacuationBatch;
+  template <bool kNoUnEvac>
+  class BatchRefFieldsVisitor;
+  // Like Process(), but leaves what other threads can see to PublishBatch().
+  template <bool kNoUnEvac>
+  ALWAYS_INLINE void ProcessInBatch(EvacuationBatch* batch, mirror::Object* obj, MemberOffset offset)
+      REQUIRES_SHARED(Locks::mutator_lock_)
+      REQUIRES(!mark_stack_lock_, !skipped_blocks_lock_, !immune_gray_stack_lock_);
+  // Install the forwarding pointers of all copies in the batch, then update the fields, then make
+  // the scanned objects non-gray. One barrier between these steps serves the whole batch.
+  // Takes the same locks as Copy(). Processing the mark stack isn't annotated for them.
+  void PublishBatch(EvacuationBatch* batch) REQUIRES_SHARED(Locks::mutator_lock_)
+      REQUIRES(!mark_stack_lock_);
+  // Install the forwarding pointer to a complete copy, or give the copy up when another thread was
+  // faster. Returns the copy that everyone uses.
+  mirror::Object* InstallCopy(Thread* const self,
+                              mirror::Object* from_ref,
+                              mirror::Object* to_ref,
+                              size_t bytes_allocated,
+                              bool fall_back_to_non_moving,
+                              size_t non_moving_space_bytes_allocated,
+                              bool published_with_release) REQUIRES_SHARED(Locks::mutator_lock_)
+      REQUIRES(!mark_stack_lock_, !skipped_blocks_lock_, !immune_gray_stack_lock_);
+  // Scan an object of the mark stack, with the fields left to `batch` if there is one.
+  // Returns whether the object has to be made non-gray afterwards.
+  bool ScanMarkStackRef(mirror::Object* to_ref, EvacuationBatch* batch)
       REQUIRES_SHARED(Locks::mutator_lock_) REQUIRES(!mark_stack_lock_);
   // Returns a to-space copy of the from-space object from_ref, and atomically installs a
   // forwarding pointer. Ensures that the forwarding reference is visible to other threads before
-  // the returned to-space pointer becomes visible to them.
+  // the returned to-space pointer becomes visible to them. A caller that makes the returned pointer
+  // visible with a store-release itself passes `published_with_release` and saves one barrier.
   EXPORT mirror::Object* Copy(Thread* const self,
                               mirror::Object* from_ref,
                               mirror::Object* holder,
-                              MemberOffset offset) REQUIRES_SHARED(Locks::mutator_lock_)
+                              MemberOffset offset,
+                              bool published_with_release = false)
+      REQUIRES_SHARED(Locks::mutator_lock_)
       REQUIRES(!mark_stack_lock_, !skipped_blocks_lock_, !immune_gray_stack_lock_);
   // Scan the reference fields of object `to_ref`.
   template <bool kNoUnEvac>
-  void Scan(mirror::Object* to_ref, size_t obj_size = 0) REQUIRES_SHARED(Locks::mutator_lock_)
+  void Scan(mirror::Object* to_ref, size_t obj_size = 0, EvacuationBatch* batch = nullptr)
+      REQUIRES_SHARED(Locks::mutator_lock_)
       REQUIRES(!mark_stack_lock_);
   // Scan the reference fields of object 'obj' in the dirty cards during
   // card-table scan. In addition to visiting the references, it also sets the

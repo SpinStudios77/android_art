@@ -1828,7 +1828,7 @@ void ConcurrentCopying::ExpandGcMarkStack() {
   DCHECK(!gc_mark_stack_->IsFull());
 }
 
-void ConcurrentCopying::PushOntoMarkStack(Thread* const self, mirror::Object* to_ref) {
+void ConcurrentCopying::PushOntoMarkStackSlow(Thread* const self, mirror::Object* to_ref) {
   DCHECK_EQ(is_mark_stack_push_disallowed_.load(std::memory_order_relaxed), 0)
       << " " << to_ref << " " << mirror::Object::PrettyTypeOf(to_ref);
   CHECK(thread_running_gc_ != nullptr);
@@ -2129,6 +2129,297 @@ void ConcurrentCopying::ProcessMarkStack() {
   }
 }
 
+// The memory barriers of a store-release are expensive on 32-bit ARM (Krait: 120 cycles each, more
+// than copying a small object), and a separate one for every forwarding pointer, every changed field
+// and every scanned object made up most of the time of a collection. So the GC-running thread does
+// everything that only it can see right away, and collects the rest here:
+//  1. The contents of the copies, including their lock words, are written.     -- barrier --
+//  2. The forwarding pointers are installed. Whoever finds one sees a complete copy.
+//                                                                              -- barrier --
+//  3. The fields of the scanned objects are updated. Whoever loads the new reference sees a complete
+//     copy, and the forwarding pointer.                                        -- barrier --
+//  4. The scanned objects become non-gray. Whoever sees that finds only to-space references.
+// Until step 2 a mutator can copy the same object. The one that installs its forwarding pointer
+// first wins, as without a batch.
+struct ConcurrentCopying::EvacuationBatch {
+  static constexpr size_t kMaxCopies = 64;
+  static constexpr size_t kMaxFields = 128;
+  static constexpr size_t kMaxScanned = 64;
+  static constexpr size_t kNumSlots = 128;
+
+  struct Copied {
+    mirror::Object* from_ref;
+    mirror::Object* to_ref;  // Our copy; after PublishBatch() the one that everyone uses.
+    LockWord lock_word;      // Of `from_ref`, when it was copied.
+    size_t bytes_allocated;
+
+    Copied()
+        : from_ref(nullptr),
+          to_ref(nullptr),
+          lock_word(LockWord::FromDefault(0u)),
+          bytes_allocated(0u) {}
+    Copied(mirror::Object* from, mirror::Object* to, LockWord word, size_t bytes)
+        : from_ref(from), to_ref(to), lock_word(word), bytes_allocated(bytes) {}
+  };
+  struct Field {
+    mirror::Object* obj;
+    uint32_t offset;
+    mirror::Object* ref;     // What the field contained.
+    mirror::Object* to_ref;  // What it gets, or null if that is `copy_index`.
+    size_t copy_index;
+  };
+
+  EvacuationBatch() {
+    Clear();
+  }
+
+  // Returns the index of the copy of `ref` in this batch, or kMaxCopies. It must not miss one: the
+  // object would be copied twice, and what is left of the second copy is an object that nobody
+  // refers to. The image writer doesn't accept that.
+  size_t Find(mirror::Object* ref) const {
+    size_t slot = Slot(ref);
+    while (slots[slot] != kFree) {
+      if (copies[slots[slot]].from_ref == ref) {
+        return slots[slot];
+      }
+      slot = (slot + 1) % kNumSlots;
+    }
+    return kMaxCopies;
+  }
+
+  // Remembers a copy. There are twice as many slots as copies, so one is free.
+  size_t AddCopy(const Copied& copy) {
+    size_t slot = Slot(copy.from_ref);
+    while (slots[slot] != kFree) {
+      slot = (slot + 1) % kNumSlots;
+    }
+    slots[slot] = dchecked_integral_cast<uint8_t>(num_copies);
+    copies[num_copies] = copy;
+    return num_copies++;
+  }
+
+  bool IsEmpty() const {
+    return num_copies == 0 && num_fields == 0 && num_scanned == 0;
+  }
+
+  void Clear() {
+    num_copies = 0;
+    num_fields = 0;
+    num_scanned = 0;
+    std::fill_n(slots, kNumSlots, kFree);
+  }
+
+  static size_t Slot(mirror::Object* ref) {
+    return (reinterpret_cast<uintptr_t>(ref) / kObjectAlignment) % kNumSlots;
+  }
+
+  static constexpr uint8_t kFree = 0xff;
+  static_assert(kMaxCopies < kFree && kNumSlots >= 2 * kMaxCopies, "slots");
+
+  size_t num_copies;
+  size_t num_fields;
+  size_t num_scanned;
+  Copied copies[kMaxCopies];
+  Field fields[kMaxFields];
+  mirror::Object* scanned[kMaxScanned];
+  uint8_t slots[kNumSlots];  // Hash table with the indexes of the copies.
+};
+
+template <bool kNoUnEvac>
+class ConcurrentCopying::BatchRefFieldsVisitor {
+ public:
+  BatchRefFieldsVisitor(ConcurrentCopying* collector, Thread* const thread, EvacuationBatch* batch)
+      : collector_(collector), thread_(thread), batch_(batch) {
+    DCHECK_IMPLIES(kNoUnEvac, collector_->use_generational_cc_);
+  }
+
+  void operator()(mirror::Object* obj, MemberOffset offset, bool /* is_static */)
+      const ALWAYS_INLINE REQUIRES_SHARED(Locks::mutator_lock_)
+      REQUIRES_SHARED(Locks::heap_bitmap_lock_) {
+    collector_->ProcessInBatch<kNoUnEvac>(batch_, obj, offset);
+  }
+
+  void operator()(ObjPtr<mirror::Class> klass, ObjPtr<mirror::Reference> ref) const
+      REQUIRES_SHARED(Locks::mutator_lock_) ALWAYS_INLINE {
+    CHECK(klass->IsTypeOfReferenceClass());
+    collector_->DelayReferenceReferent(klass, ref);
+  }
+
+  void VisitRootIfNonNull(mirror::CompressedReference<mirror::Object>* root) const
+      ALWAYS_INLINE
+      REQUIRES_SHARED(Locks::mutator_lock_) {
+    if (!root->IsNull()) {
+      VisitRoot(root);
+    }
+  }
+
+  void VisitRoot(mirror::CompressedReference<mirror::Object>* root) const
+      ALWAYS_INLINE
+      REQUIRES_SHARED(Locks::mutator_lock_) {
+    // Roots don't come in numbers, so they are updated at once. If the object is in the batch, it has
+    // to get its forwarding pointer first.
+    if (UNLIKELY(batch_->Find(root->AsMirrorPtr()) != EvacuationBatch::kMaxCopies)) {
+      collector_->PublishBatch(batch_);
+    }
+    collector_->MarkRoot</*kGrayImmuneObject=*/false>(thread_, root);
+  }
+
+ private:
+  ConcurrentCopying* const collector_;
+  Thread* const thread_;
+  EvacuationBatch* const batch_;
+};
+
+template <bool kNoUnEvac>
+inline void ConcurrentCopying::ProcessInBatch(EvacuationBatch* batch,
+                                              mirror::Object* obj,
+                                              MemberOffset offset) {
+  Thread* const self = thread_running_gc_;
+  DCHECK_EQ(Thread::Current(), self);
+  mirror::Object* ref = obj->GetFieldObject<
+      mirror::Object, kVerifyNone, kWithoutReadBarrier, false>(offset);
+  if (ref == nullptr) {
+    return;
+  }
+  if (!region_space_->HasAddress(ref) ||
+      region_space_->GetRegionTypeUnsafe(ref) !=
+          space::RegionSpace::RegionType::kRegionTypeFromSpace) {
+    // Objects outside of the from-space stay where they are, so there is no field to update.
+    mirror::Object* to_ref = Mark</*kGrayImmuneObject=*/false, kNoUnEvac, /*kFromGCThread=*/true>(
+        self, ref, /*holder=*/ obj, offset);
+    DCHECK_EQ(to_ref, ref);
+    return;
+  }
+  size_t copy_index = EvacuationBatch::kMaxCopies;
+  mirror::Object* to_ref = GetFwdPtr(ref);
+  if (to_ref == nullptr) {
+    copy_index = batch->Find(ref);
+    if (copy_index == EvacuationBatch::kMaxCopies) {
+      mirror::Class* klass = ref->GetClass<kVerifyNone, kWithoutReadBarrier>();
+      size_t obj_size = 0;
+      size_t alloc_size = 0;
+      size_t bytes_allocated = 0;
+      size_t unused_size;
+      if (LIKELY(klass != nullptr)) {
+        obj_size = ref->SizeOf<kDefaultVerifyFlags>();
+        alloc_size = RoundUp(obj_size, space::RegionSpace::kAlignment);
+        CHECK_LE(alloc_size, space::RegionSpace::kRegionSize);
+        to_ref = region_space_->AllocNonvirtual</*kForEvac=*/ true>(
+            alloc_size, &bytes_allocated, nullptr, &unused_size);
+      }
+      if (LIKELY(to_ref != nullptr)) {
+        DCHECK_EQ(alloc_size, bytes_allocated);
+        LockWord lock_word = ref->GetLockWord(false);
+        to_ref->SetClass(klass);
+        if (LIKELY(lock_word.GetState() != LockWord::kForwardingAddress)) {
+          to_ref->SetLockWord(lock_word, false);
+          to_ref->SetReadBarrierState(ReadBarrier::GrayState());
+        }
+        // The object in the from-space is immutable other than the lock word, see Copy().
+        memcpy(reinterpret_cast<uint8_t*>(to_ref) + sizeof(mirror::Object),
+               reinterpret_cast<const uint8_t*>(ref) + sizeof(mirror::Object),
+               obj_size - sizeof(mirror::Object));
+        copy_index = batch->AddCopy(
+            EvacuationBatch::Copied(ref, to_ref, lock_word, bytes_allocated));
+        to_ref = nullptr;
+      } else {
+        // The to-space is full, or the object is invalid.
+        to_ref = Copy(self, ref, /*holder=*/ obj, offset, /*published_with_release=*/ true);
+        copy_index = EvacuationBatch::kMaxCopies;
+      }
+    }
+  }
+  batch->fields[batch->num_fields++] = {obj, offset.Uint32Value(), ref, to_ref, copy_index};
+  if (UNLIKELY(batch->num_fields == EvacuationBatch::kMaxFields ||
+               batch->num_copies == EvacuationBatch::kMaxCopies)) {
+    PublishBatch(batch);
+  }
+}
+
+void ConcurrentCopying::PublishBatch(EvacuationBatch* batch) NO_THREAD_SAFETY_ANALYSIS {
+  Thread* const self = thread_running_gc_;
+  if (batch->num_copies != 0) {
+    std::atomic_thread_fence(std::memory_order_release);
+    for (size_t i = 0; i != batch->num_copies; ++i) {
+      EvacuationBatch::Copied& copy = batch->copies[i];
+      if (LIKELY(copy.lock_word.GetState() != LockWord::kForwardingAddress) &&
+          LIKELY(copy.from_ref->CasLockWord(
+              copy.lock_word,
+              LockWord::FromForwardingAddress(reinterpret_cast<size_t>(copy.to_ref)),
+              CASMode::kStrong,
+              std::memory_order_relaxed))) {
+        DCHECK(region_space_->IsInToSpace(copy.to_ref));
+        DCHECK(copy.to_ref->GetReadBarrierState() == ReadBarrier::GrayState());
+        objects_moved_gc_thread_ += 1;
+        bytes_moved_gc_thread_ += copy.bytes_allocated;
+        PushOntoMarkStack(self, copy.to_ref);
+      } else {
+        // Another thread copied, locked or hashed the object in the meantime.
+        copy.to_ref = InstallCopy(self,
+                                  copy.from_ref,
+                                  copy.to_ref,
+                                  copy.bytes_allocated,
+                                  /*fall_back_to_non_moving=*/ false,
+                                  /*non_moving_space_bytes_allocated=*/ 0u,
+                                  /*published_with_release=*/ true);
+      }
+    }
+  }
+  if (batch->num_fields != 0) {
+    std::atomic_thread_fence(std::memory_order_release);
+    for (size_t i = 0; i != batch->num_fields; ++i) {
+      const EvacuationBatch::Field& field = batch->fields[i];
+      const MemberOffset offset(field.offset);
+      mirror::Object* new_ref = field.copy_index != EvacuationBatch::kMaxCopies
+          ? batch->copies[field.copy_index].to_ref
+          : field.to_ref;
+      DCHECK(new_ref != nullptr);
+      // This may fail if the mutator writes to the field at the same time. But it's ok.
+      do {
+        if (field.ref != field.obj->GetFieldObject<
+                mirror::Object, kVerifyNone, kWithoutReadBarrier, false>(offset)) {
+          break;
+        }
+      } while (!field.obj->CasFieldObjectWithoutWriteBarrier<false, false, kVerifyNone>(
+          offset, field.ref, new_ref, CASMode::kWeak, std::memory_order_relaxed));
+    }
+  }
+  if (batch->num_scanned != 0) {
+    std::atomic_thread_fence(std::memory_order_release);
+    for (size_t i = 0; i != batch->num_scanned; ++i) {
+      bool success = batch->scanned[i]->AtomicSetReadBarrierState(
+          ReadBarrier::GrayState(), ReadBarrier::NonGrayState(), std::memory_order_relaxed);
+      DCHECK(success) << "Must succeed as we won the race.";
+    }
+  }
+  batch->Clear();
+}
+
+size_t ConcurrentCopying::DrainGcMarkStack() {
+  size_t count = 0;
+  if (gc_mark_stack_->IsEmpty()) {
+    return count;
+  }
+  // Too large for the stack.
+  std::unique_ptr<EvacuationBatch> batch(new EvacuationBatch());
+  while (true) {
+    while (!gc_mark_stack_->IsEmpty()) {
+      mirror::Object* to_ref = gc_mark_stack_->PopBack();
+      ++count;
+      if (ScanMarkStackRef(to_ref, batch.get())) {
+        batch->scanned[batch->num_scanned++] = to_ref;
+        if (batch->num_scanned == EvacuationBatch::kMaxScanned) {
+          PublishBatch(batch.get());
+        }
+      }
+    }
+    if (batch->IsEmpty()) {
+      return count;
+    }
+    // This can put new objects on the mark stack.
+    PublishBatch(batch.get());
+  }
+}
 bool ConcurrentCopying::ProcessMarkStackOnce() {
   DCHECK(thread_running_gc_ != nullptr);
   Thread* const self = Thread::Current();
@@ -2144,11 +2435,7 @@ bool ConcurrentCopying::ProcessMarkStackOnce() {
                                               REQUIRES_SHARED(Locks::mutator_lock_) {
                                             ProcessMarkStackRef(ref);
                                           });
-    while (!gc_mark_stack_->IsEmpty()) {
-      mirror::Object* to_ref = gc_mark_stack_->PopBack();
-      ProcessMarkStackRef(to_ref);
-      ++count;
-    }
+    count += DrainGcMarkStack();
     gc_mark_stack_->Reset();
   } else if (mark_stack_mode == kMarkStackModeShared) {
     // Do an empty checkpoint to avoid a race with a mutator preempted in the middle of a read
@@ -2189,11 +2476,7 @@ bool ConcurrentCopying::ProcessMarkStackOnce() {
       CHECK_EQ(pooled_mark_stacks_.size(), kMarkStackPoolSize);
     }
     // Process the GC mark stack in the exclusive mode. No need to take the lock.
-    while (!gc_mark_stack_->IsEmpty()) {
-      mirror::Object* to_ref = gc_mark_stack_->PopBack();
-      ProcessMarkStackRef(to_ref);
-      ++count;
-    }
+    count += DrainGcMarkStack();
     gc_mark_stack_->Reset();
   }
 
@@ -2246,6 +2529,15 @@ size_t ConcurrentCopying::ProcessThreadLocalMarkStacks(bool disable_weak_ref_acc
 }
 
 inline void ConcurrentCopying::ProcessMarkStackRef(mirror::Object* to_ref) {
+  if (ScanMarkStackRef(to_ref, /*batch=*/ nullptr)) {
+    bool success = to_ref->AtomicSetReadBarrierState(
+        ReadBarrier::GrayState(), ReadBarrier::NonGrayState(), std::memory_order_release);
+    DCHECK(success) << "Must succeed as we won the race.";
+  }
+}
+
+inline bool ConcurrentCopying::ScanMarkStackRef(mirror::Object* to_ref, EvacuationBatch* batch) {
+  bool make_non_gray = false;
   DCHECK(!region_space_->IsInFromSpace(to_ref));
   size_t obj_size = 0;
   space::RegionSpace::RegionType rtype = region_space_->GetRegionType(to_ref);
@@ -2334,9 +2626,9 @@ inline void ConcurrentCopying::ProcessMarkStackRef(mirror::Object* to_ref) {
   if (perform_scan) {
     obj_size = to_ref->SizeOf<kDefaultVerifyFlags>();
     if (use_generational_cc_ && young_gen_) {
-      Scan<true>(to_ref, obj_size);
+      Scan<true>(to_ref, obj_size, batch);
     } else {
-      Scan<false>(to_ref, obj_size);
+      Scan<false>(to_ref, obj_size, batch);
     }
   }
   if (kUseBakerReadBarrier) {
@@ -2365,11 +2657,8 @@ inline void ConcurrentCopying::ProcessMarkStackRef(mirror::Object* to_ref) {
     // concurrently marked after the Scan() call above has enqueued the Reference, in which case the
     // above IsInToSpace() evaluates to true and we change the color from gray to non-gray here in
     // this else block.
-    if (kUseBakerReadBarrier) {
-      bool success = to_ref->AtomicSetReadBarrierState(
-          ReadBarrier::GrayState(), ReadBarrier::NonGrayState(), std::memory_order_release);
-      DCHECK(success) << "Must succeed as we won the race.";
-    }
+    // The caller does that, once the updated fields are visible.
+    make_non_gray = kUseBakerReadBarrier;
   }
 #else
   DCHECK(!kUseBakerReadBarrier);
@@ -2394,6 +2683,7 @@ inline void ConcurrentCopying::ProcessMarkStackRef(mirror::Object* to_ref) {
         visitor,
         visitor);
   }
+  return make_non_gray;
 }
 
 class ConcurrentCopying::DisableWeakRefAccessCallback : public Closure {
@@ -3124,7 +3414,9 @@ class ConcurrentCopying::RefFieldsVisitor {
 };
 
 template <bool kNoUnEvac>
-inline void ConcurrentCopying::Scan(mirror::Object* to_ref, size_t obj_size) {
+inline void ConcurrentCopying::Scan(mirror::Object* to_ref,
+                                    size_t obj_size,
+                                    EvacuationBatch* batch) {
   // Cannot have `kNoUnEvac` when Generational CC collection is disabled.
   DCHECK_IMPLIES(kNoUnEvac, use_generational_cc_);
   if (kDisallowReadBarrierDuringScan && !Runtime::Current()->IsActiveTransaction()) {
@@ -3140,10 +3432,16 @@ inline void ConcurrentCopying::Scan(mirror::Object* to_ref, size_t obj_size) {
 
   DCHECK(!region_space_->IsInFromSpace(to_ref));
   DCHECK_EQ(Thread::Current(), thread_running_gc_);
-  RefFieldsVisitor<kNoUnEvac> visitor(this, thread_running_gc_);
   // Disable the read barrier for a performance reason.
-  to_ref->VisitReferences</*kVisitNativeRoots=*/true, kDefaultVerifyFlags, kWithoutReadBarrier>(
-      visitor, visitor);
+  if (batch != nullptr) {
+    BatchRefFieldsVisitor<kNoUnEvac> visitor(this, thread_running_gc_, batch);
+    to_ref->VisitReferences</*kVisitNativeRoots=*/true, kDefaultVerifyFlags, kWithoutReadBarrier>(
+        visitor, visitor);
+  } else {
+    RefFieldsVisitor<kNoUnEvac> visitor(this, thread_running_gc_);
+    to_ref->VisitReferences</*kVisitNativeRoots=*/true, kDefaultVerifyFlags, kWithoutReadBarrier>(
+        visitor, visitor);
+  }
   if (kDisallowReadBarrierDuringScan && !Runtime::Current()->IsActiveTransaction()) {
     thread_running_gc_->ModifyDebugDisallowReadBarrier(-1);
   }
@@ -3375,7 +3673,8 @@ mirror::Object* ConcurrentCopying::AllocateInSkippedBlock(Thread* const self, si
 mirror::Object* ConcurrentCopying::Copy(Thread* const self,
                                         mirror::Object* from_ref,
                                         mirror::Object* holder,
-                                        MemberOffset offset) {
+                                        MemberOffset offset,
+                                        bool published_with_release) {
   DCHECK(region_space_->IsInFromSpace(from_ref));
   // If the class pointer is null, the object is invalid. This could occur for a dangling pointer
   // from a previous GC that is either inside or outside the allocated region.
@@ -3449,7 +3748,22 @@ mirror::Object* ConcurrentCopying::Copy(Thread* const self,
   memcpy(reinterpret_cast<uint8_t*>(to_ref) + kObjectHeaderSize,
          reinterpret_cast<const uint8_t*>(from_ref) + kObjectHeaderSize,
          obj_size - kObjectHeaderSize);
+  return InstallCopy(self,
+                     from_ref,
+                     to_ref,
+                     bytes_allocated,
+                     fall_back_to_non_moving,
+                     non_moving_space_bytes_allocated,
+                     published_with_release);
+}
 
+mirror::Object* ConcurrentCopying::InstallCopy(Thread* const self,
+                                               mirror::Object* from_ref,
+                                               mirror::Object* to_ref,
+                                               size_t bytes_allocated,
+                                               bool fall_back_to_non_moving,
+                                               size_t non_moving_space_bytes_allocated,
+                                               bool published_with_release) {
   // Attempt to install the forward pointer. This is in a loop as the
   // lock word atomic write can fail.
   while (true) {
@@ -3535,7 +3849,9 @@ mirror::Object* ConcurrentCopying::Copy(Thread* const self,
       CHECK_NE(to_ref->GetLockWord(false).GetState(), LockWord::kForwardingAddress);
       // Make sure that anyone who sees to_ref also sees both the object contents and the
       // fwd pointer.
-      QuasiAtomic::ThreadFenceForConstructor();
+      if (!published_with_release) {
+        QuasiAtomic::ThreadFenceForConstructor();
+      }
       PushOntoMarkStack(self, to_ref);
       return to_ref;
     } else {
@@ -3623,7 +3939,7 @@ mirror::Object* ConcurrentCopying::MarkNonMoving(Thread* const self,
     // The sticky-bit CC collector is only compatible with Baker-style read barriers.
     DCHECK(kUseBakerReadBarrier);
     // Not done scanning, use AtomicSetReadBarrierPointer.
-    if (!done_scanning_.load(std::memory_order_acquire)) {
+    if (!IsDoneScanning(self)) {
       // Since the mark bitmap is still filled in from last GC, we can not use that or else the
       // mutator may see references to the from space. Instead, use the Baker pointer itself as
       // the mark bit.
